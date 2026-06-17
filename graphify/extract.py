@@ -80,11 +80,19 @@ def _make_id(*parts: str) -> str:
 
 def _file_stem(path: Path) -> str:
     """Return a stem qualified with the parent directory name to avoid ID collisions
-    when multiple files share the same filename in different directories (#550)."""
+    when multiple files share the same filename in different directories (#550).
+
+    The file extension is appended so same-named files of different types in one
+    directory do not collapse to one node id — notably Godot's ``foo.tscn`` +
+    ``foo.gd`` convention, where a scene and its script would otherwise share an
+    id and break scene->script dependency edges (gdscript-support patch)."""
+    suffix = path.suffix.lower().lstrip(".")
     parent = path.parent.name
     if parent and parent not in (".", ""):
-        return f"{parent}.{path.stem}"
-    return path.stem
+        base = f"{parent}.{path.stem}"
+    else:
+        base = path.stem
+    return f"{base}.{suffix}" if suffix else base
 
 
 def _file_node_id(rel_path: Path) -> str:
@@ -3579,6 +3587,19 @@ def _extract_generic(path: Path, config: LanguageConfig) -> dict:
                         name = func_node.child_by_field_name("field") or func_node.child_by_field_name("name")
                         if name:
                             callee_name = _read_text(name, source)
+            elif config.ts_module == "tree_sitter_gdscript":
+                # GDScript callee is an unnamed first child (no `function` field):
+                #   call:           identifier(callee) + arguments
+                #   attribute_call: identifier(method) + arguments  (obj.method())
+                if node.type == "attribute_call":
+                    is_member_call = True
+                for child in node.children:
+                    if child.type == "identifier":
+                        callee_name = _read_text(child, source)
+                        break
+                    if not child.is_named:
+                        continue
+                    break
             else:
                 # Generic: get callee from call_function_field
                 func_node = node.child_by_field_name(config.call_function_field) if config.call_function_field else None
@@ -12181,8 +12202,251 @@ def extract_terraform(path: Path) -> dict:
     return {"nodes": nodes, "edges": edges}
 
 
+# ── GDScript (Godot) ─────────────────────────────────────────────────────────
+# Added by the gdscript-support patch. Grammar: PrestonKnopp/tree-sitter-gdscript
+# (pip module ``tree_sitter_gdscript``, exposes ``language()``).
+#
+# Godot has no import statement: cross-file/scene dependencies live in
+# ``preload()`` / ``load()`` calls and in ``extends`` clauses. Those are resolved
+# here to the target file's node id (``_make_id(str(path))`` — the same id
+# ``_extract_generic`` assigns), so dependency edges land on real nodes. Scene
+# (.tscn) / resource (.tres) targets have no extracted node of their own, so they
+# are materialized (returned as (id, label) pairs) to survive build pruning.
+#
+# Known scaffold limitations (intentional, see README): ``var x = load(...)``
+# runtime deps and inner-class ``extends`` are not tracked.
+
+_GDSCRIPT_PROJECT_ROOT_CACHE: dict[str, "Path | None"] = {}
+
+
+def _gdscript_project_root(start: Path) -> "Path | None":
+    """Walk up from a .gd file to the directory holding project.godot (res:// root)."""
+    key = str(start.parent)
+    if key in _GDSCRIPT_PROJECT_ROOT_CACHE:
+        return _GDSCRIPT_PROJECT_ROOT_CACHE[key]
+    root: Path | None = None
+    probe = start.parent
+    for _ in range(40):
+        if (probe / "project.godot").is_file():
+            root = probe
+            break
+        if probe.parent == probe:
+            break
+        probe = probe.parent
+    _GDSCRIPT_PROJECT_ROOT_CACHE[key] = root
+    return root
+
+
+def _resolve_gdscript_res_path(raw: str, str_path: str) -> "str | None":
+    """Resolve a Godot ``res://`` / relative resource path to the target file's node id.
+
+    The path form (absolute vs relative) is kept consistent with the importing
+    file's path so the id matches the target file's ``_make_id(str(path))`` node.
+    """
+    if not raw or raw.startswith("user://"):
+        return None
+    src = Path(str_path)
+    if raw.startswith("res://"):
+        root = _gdscript_project_root(src)
+        if root is None:
+            return None
+        target = root / raw[len("res://"):]
+    else:
+        target = src.parent / raw
+    target = Path(os.path.normpath(target))
+    return _make_id(str(target))
+
+
+_GDSCRIPT_PRELOAD_RE = re.compile(r"""(?:preload|load)\s*\(\s*['"]([^'"]+)['"]""")
+
+
+def _gdscript_emit_dep(raw: str, relation: str, context: str, line: int,
+                       file_nid: str, edges: list, str_path: str,
+                       out: list) -> None:
+    tgt_nid = _resolve_gdscript_res_path(raw, str_path)
+    if not tgt_nid:
+        return
+    edges.append({
+        "source": file_nid,
+        "target": tgt_nid,
+        "relation": relation,
+        "context": context,
+        "confidence": "EXTRACTED",
+        "confidence_score": 1.0,
+        "source_file": str_path,
+        "source_location": f"L{line}",
+        "weight": 1.0,
+    })
+    # .gd targets already have their own file node; scene/resource targets do
+    # not, so materialize them to keep the edge from being pruned as dangling.
+    if not raw.lower().endswith(".gd"):
+        out.append((tgt_nid, Path(raw).name))
+
+
+def _gdscript_handle_extends(node, source: bytes, file_nid: str, stem: str,
+                             edges: list, str_path: str, out: list) -> None:
+    line = node.start_point[0] + 1
+    for child in node.children:
+        if not child.is_named:
+            continue
+        if child.type == "string":
+            raw = _read_text(child, source).strip("'\"")
+            _gdscript_emit_dep(raw, "inherits", "extends_path", line,
+                               file_nid, edges, str_path, out)
+            return
+        if child.type == "type":
+            base = _read_text(child, source).strip()
+            if not base:
+                return
+            base_nid = _make_id(base)
+            edges.append({
+                "source": file_nid,
+                "target": base_nid,
+                "relation": "inherits",
+                "context": "extends",
+                "confidence": "EXTRACTED",
+                "confidence_score": 1.0,
+                "source_file": str_path,
+                "source_location": f"L{line}",
+                "weight": 1.0,
+            })
+            out.append((base_nid, base))
+            return
+
+
+def _import_gdscript(node, source: bytes, file_nid: str, stem: str,
+                     edges: list, str_path: str) -> list:
+    """Resolve Godot dependencies: preload/load (const) and extends clauses."""
+    out: list = []
+    t = node.type
+    if t == "const_statement":
+        text = _read_text(node, source)
+        line = node.start_point[0] + 1
+        for m in _GDSCRIPT_PRELOAD_RE.finditer(text):
+            _gdscript_emit_dep(m.group(1), "imports", "preload", line,
+                               file_nid, edges, str_path, out)
+    elif t == "extends_statement":
+        _gdscript_handle_extends(node, source, file_nid, stem, edges, str_path, out)
+    elif t == "class_name_statement":
+        # One-line ``class_name Foo extends Bar`` nests the extends clause here.
+        for child in node.children:
+            if child.type == "extends_statement":
+                _gdscript_handle_extends(child, source, file_nid, stem, edges, str_path, out)
+    return out
+
+
+_GDSCRIPT_CONFIG = LanguageConfig(
+    ts_module="tree_sitter_gdscript",
+    ts_language_fn="language",
+    class_types=frozenset({"class_definition"}),
+    function_types=frozenset({"function_definition", "constructor_definition"}),
+    import_types=frozenset({"const_statement", "extends_statement", "class_name_statement"}),
+    call_types=frozenset({"call", "attribute_call"}),
+    call_function_field="",
+    call_accessor_node_types=frozenset({"attribute_call"}),
+    call_accessor_field="",
+    name_fallback_child_types=("name", "identifier"),
+    body_fallback_child_types=("class_body", "body"),
+    function_boundary_types=frozenset({"function_definition", "constructor_definition"}),
+    import_handler=_import_gdscript,
+)
+
+
+def extract_gdscript(path: Path) -> dict:
+    """Extract classes, functions, calls, preload/extends deps from a .gd file."""
+    return _extract_generic(path, _GDSCRIPT_CONFIG)
+
+
+# ── Godot scenes / resources (.tscn / .tres) ─────────────────────────────────
+# Added by the gdscript-support patch. These are INI-like text files, not a
+# tree-sitter language, so this is a hand-written line parser. The valuable
+# signal is the `[ext_resource ... path="res://…"]` lines: a scene's dependency
+# on its script, sub-scenes, and resources — the cross-file wiring that lives in
+# scenes rather than GDScript. Edges resolve to the target file's node id (same
+# id convention as the .gd extractor), so a scene links to the real script/scene
+# node already in the graph.
+
+# Targets that have their own extracted node — link, don't materialize.
+_SCENE_LINKED_EXTS = frozenset({".gd", ".tscn", ".tres"})
+# Pure assets — skipped by default to keep the graph focused (textures, audio,
+# models, fonts). Their scene references are real but add little for code nav.
+_SCENE_ASSET_EXTS = frozenset({
+    ".png", ".jpg", ".jpeg", ".webp", ".svg", ".bmp", ".tga", ".exr", ".hdr",
+    ".ktx", ".dds", ".ogg", ".wav", ".mp3", ".ttf", ".otf", ".fnt", ".res",
+    ".glb", ".gltf", ".obj", ".fbx", ".blend", ".import",
+})
+_SCENE_EXT_RESOURCE_RE = re.compile(r'^\[ext_resource\b')
+_SCENE_TYPE_RE = re.compile(r'\btype="([^"]+)"')
+_SCENE_PATH_RE = re.compile(r'\bpath="([^"]+)"')
+
+
+def extract_scene(path: Path) -> dict:
+    """Extract ext_resource dependency edges from a Godot .tscn / .tres file."""
+    nodes: list[dict] = []
+    edges: list[dict] = []
+    seen: set[str] = set()
+    str_path = str(path)
+    file_nid = _make_id(str_path)
+    nodes.append({
+        "id": file_nid,
+        "label": path.name,
+        "file_type": "code",
+        "source_file": str_path,
+        "source_location": "L1",
+    })
+    seen.add(file_nid)
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError as e:
+        return {"nodes": nodes, "edges": edges, "error": str(e)}
+
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if not _SCENE_EXT_RESOURCE_RE.match(line):
+            continue
+        mpath = _SCENE_PATH_RE.search(line)
+        if not mpath:
+            continue
+        raw = mpath.group(1)
+        ext = os.path.splitext(raw)[1].lower()
+        if ext in _SCENE_ASSET_EXTS:
+            continue  # skip pure-asset deps (toggle: remove this to include them)
+        tgt_nid = _resolve_gdscript_res_path(raw, str_path)
+        if not tgt_nid:
+            continue
+        mtype = _SCENE_TYPE_RE.search(line)
+        context = (mtype.group(1).lower() if mtype else "resource")
+        edges.append({
+            "source": file_nid,
+            "target": tgt_nid,
+            "relation": "imports",
+            "context": context,
+            "confidence": "EXTRACTED",
+            "confidence_score": 1.0,
+            "source_file": str_path,
+            "source_location": f"L{lineno}",
+            "weight": 1.0,
+        })
+        # Targets that aren't separately extracted (e.g. shaders) need a node so
+        # the edge survives build pruning; .gd/.tscn/.tres already have theirs.
+        if ext not in _SCENE_LINKED_EXTS and tgt_nid not in seen:
+            nodes.append({
+                "id": tgt_nid,
+                "label": Path(raw).name,
+                "file_type": "code",
+                "type": "resource",
+                "source_file": "",
+                "source_location": "",
+            })
+            seen.add(tgt_nid)
+
+    return {"nodes": nodes, "edges": edges}
+
+
 _DISPATCH: dict[str, Any] = {
     ".py": extract_python,
+    ".gd": extract_gdscript,
+    ".tscn": extract_scene,
+    ".tres": extract_scene,
     ".js": extract_js,
     ".jsx": extract_js,
     ".mjs": extract_js,
