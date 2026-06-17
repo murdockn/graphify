@@ -3102,6 +3102,10 @@ def _extract_generic(path: Path, config: LanguageConfig) -> dict:
                 func_name: str | None = "deinit"
             elif t == "subscript_declaration":
                 func_name = "subscript"
+            elif t == "constructor_definition":
+                # GDScript `func _init()` — the name is an unnamed token, not a
+                # named child, so generic resolution misses it. It's always _init.
+                func_name = "_init"
             elif config.resolve_function_name_fn is not None:
                 # C/C++ style: use declarator
                 declarator = node.child_by_field_name("declarator")
